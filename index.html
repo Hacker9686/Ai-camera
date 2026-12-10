@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Camera</title>
+<style>
+body{margin:0;padding:0;background:#0d1520;color:#e6edf5;font-family:system-ui,sans-serif}
+h1{display:none}
+#status{margin:6px 8px}
+canvas{width:100%;background:#000;display:block}
+.row{display:flex;gap:8px;margin:8px}
+button{flex:1;padding:12px;border:0;border-radius:8px;background:#1f6feb;color:#fff;font-size:14px}
+.card{flex:1;background:#172334;border-radius:8px;padding:8px;text-align:center;font-size:12px}
+.card b{display:block;font-size:22px}
+#log{font-size:13px;background:#172334;border-radius:8px;margin:8px;padding:8px;max-height:180px;overflow:auto}
+</style>
+</head>
+<body>
+<h1>AI Camera</h1>
+<canvas id="c" width="640" height="480"></canvas>
+<p id="status">Start button-a thattunga</p>
+<div class="row">
+  <button id="start">Start</button>
+  <button id="flip">Camera maathu</button>
+  <button id="zone">Zone set</button>
+</div>
+<div class="row">
+  <div class="card">Ippo aal<b id="p">0</b></div>
+  <div class="card">Ippo vandi<b id="v">0</b></div>
+  <div class="card">Total IDs<b id="t">0</b></div>
+  <div class="card">Alerts<b id="a">0</b></div>
+</div>
+<div id="log">Alerts inga varum</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+
+const VEHICLES = ['car','truck','bus','motorcycle','bicycle'];
+let model, stream, facing = 'environment', running = false, starting = false;
+let tracks = [], nextId = 1, total = 0, alerts = 0, zone = null, picking = null;
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: facing, width: {ideal: 640}}, audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  tracks = []; zone = null;
+}
+
+$('start').onclick = async () => {
+  if (running || starting) return;
+  starting = true;
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  try {
+    $('status').textContent = 'AI model load aagudhu...';
+    model = model || await cocoSsd.load();
+    await openCamera();
+    running = true;
+    navigator.wakeLock?.request('screen').catch(() => {});
+    $('status').textContent = 'Live';
+    loop();
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+  starting = false;
+};
+
+$('flip').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  if (!running) return;
+  try { await openCamera(); }
+  catch (e) { $('status').textContent = 'Error: ' + e.message; }
+};
+
+$('zone').onclick = () => {
+  picking = []; zone = null;
+  $('status').textContent = 'Video-la rendu opposite corners thattunga';
+};
+
+canvas.onclick = e => {
+  if (!picking) return;
+  const r = canvas.getBoundingClientRect();
+  picking.push([(e.clientX - r.left) * canvas.width / r.width,
+                (e.clientY - r.top) * canvas.height / r.height]);
+  if (picking.length === 2) {
+    const [[x1,y1],[x2,y2]] = picking;
+    zone = [Math.min(x1,x2), Math.min(y1,y2), Math.abs(x2-x1), Math.abs(y2-y1)];
+    picking = null;
+    $('status').textContent = 'Zone ready';
+  }
+};
+
+function iou(a, b) {
+  const w = Math.max(0, Math.min(a[0]+a[2], b[0]+b[2]) - Math.max(a[0], b[0]));
+  const h = Math.max(0, Math.min(a[1]+a[3], b[1]+b[3]) - Math.max(a[1], b[1]));
+  return w*h / (a[2]*a[3] + b[2]*b[3] - w*h);
+}
+
+function track(detections) {
+  const free = new Set(tracks);
+  for (const d of detections) {
+    let best = null, score = 0.25;
+    for (const t of free) {
+      const s = iou(t.box, d.bbox);
+      if (t.type === d.class && s > score) { best = t; score = s; }
+    }
+    if (best) free.delete(best);
+    else { best = {type: d.class, hits: 0}; tracks.push(best); }
+    Object.assign(best, {box: d.bbox, score: d.score, missed: 0});
+    if (++best.hits === 3) { best.id = nextId++; total++; }
+  }
+  free.forEach(t => t.missed++);
+  tracks = tracks.filter(t => t.missed < 10);
+}
+
+function addAlert(text) {
+  if (!alerts) $('log').textContent = '';
+  alerts++;
+  const line = document.createElement('div');
+  line.textContent = new Date().toLocaleTimeString() + ' - ' + text;
+  $('log').prepend(line);
+  if (navigator.vibrate) navigator.vibrate(200);
+}
+
+function draw() {
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  ctx.lineWidth = 3; ctx.font = '16px system-ui';
+  if (zone) { ctx.strokeStyle = '#ff4d4f'; ctx.strokeRect(...zone); }
+  let people = 0, vehicles = 0;
+  for (const t of tracks) {
+    if (!t.id || t.missed) continue;
+    const [x,y,w,h] = t.box;
+    const isPerson = t.type === 'person', isVehicle = VEHICLES.includes(t.type);
+    if (isPerson) people++;
+    if (isVehicle) vehicles++;
+    const fx = x + w/2, fy = y + h;
+    const inside = zone && fx > zone[0] && fx < zone[0]+zone[2] && fy > zone[1] && fy < zone[1]+zone[3];
+    if (inside && isPerson && !t.alerted) { t.alerted = true; addAlert('Person ' + t.id + ' zone-kulla vandhaar'); }
+    const color = inside ? '#ff4d4f' : isPerson ? '#3ddc84' : isVehicle ? '#ffc53d' : '#40a9ff';
+    const label = t.type + ' #' + t.id + ' ' + Math.round(t.score*100) + '%';
+    ctx.strokeStyle = color; ctx.strokeRect(x,y,w,h);
+    ctx.fillStyle = color; ctx.fillRect(x, y-20, ctx.measureText(label).width+8, 20);
+    ctx.fillStyle = '#000'; ctx.fillText(label, x+4, y-5);
+  }
+  $('p').textContent = people; $('v').textContent = vehicles;
+  $('t').textContent = total; $('a').textContent = alerts;
+}
+
+async function loop() {
+  try {
+    if (video.readyState >= 2) {
+      track(await model.detect(video, 20, 0.5));
+      draw();
+    }
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
