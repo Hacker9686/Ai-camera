@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Camera</title>
+<style>
+body{margin:0;padding:0;background:#0d1520;color:#e6edf5;font-family:system-ui,sans-serif}
+h1{display:none}
+#status{margin:6px 8px}
+canvas{width:100%;background:#000;display:block}
+.row{display:flex;gap:8px;margin:8px}
+button{flex:1;padding:12px;border:0;border-radius:8px;background:#1f6feb;color:#fff;font-size:14px}
+.card{flex:1;background:#172334;border-radius:8px;padding:8px;text-align:center;font-size:12px}
+.card b{display:block;font-size:22px}
+#log{font-size:13px;background:#172334;border-radius:8px;margin:8px;padding:8px;max-height:180px;overflow:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin:8px}
+.panel{background:#172334;border:1px solid #24507a;border-radius:8px;padding:6px;font-size:12px}
+.panel canvas{border-radius:4px;margin-top:4px;background:#0d1520}
+</style>
+</head>
+<body>
+<h1>AI Camera</h1>
+<canvas id="c" width="640" height="480"></canvas>
+<p id="status">Start button-a thattunga</p>
+<div class="row">
+  <button id="start">Start</button>
+  <button id="flip">Camera maathu</button>
+  <button id="zone">Zone set</button>
+</div>
+<div class="row"><button id="web">🕸️ Web: Normal</button><button id="zoom">🔍 1x</button></div>
+<div class="row"><button id="rec">⏺ Record</button><button id="heat">🔥 Heatmap</button><button id="gps">📍 GPS</button></div>
+<div class="row">
+  <div class="card">Ippo aal<b id="p">0</b></div>
+  <div class="card">Ippo vandi<b id="v">0</b></div>
+  <div class="card">Total IDs<b id="t">0</b></div>
+  <div class="card">Alerts<b id="a">0</b></div>
+</div>
+<div class="grid">
+  <div class="panel">Object types<canvas id="pie" width="300" height="200"></canvas></div>
+  <div class="panel">Trajectory heatmap<canvas id="map" width="300" height="200"></canvas></div>
+  <div class="panel">Count (last 60s)<canvas id="count" width="300" height="200"></canvas></div>
+  <div class="panel">Walking speed (approx m/s)<canvas id="speed" width="300" height="200"></canvas></div>
+</div>
+<div class="row"><div class="card">Loitering (30s+)<b id="loit">0</b></div></div>
+<div id="log">Alerts inga varum</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+
+const VEHICLES = ['car','truck','bus','motorcycle','bicycle'];
+let model, stream, facing = 'environment', running = false, starting = false;
+let tracks = [], nextId = 1, total = 0, alerts = 0, zone = null, picking = null;
+
+const frame = document.createElement('canvas'), fctx = frame.getContext('2d');
+const WEBS = ['Normal','Splitter','Taser'], heatPoints = [];
+let webType = 0, zoom = 1, showHeat = false, shots = [], lockId = null, place = '', gpsWatch = null, recorder = null, audio;
+
+function thwip() {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = 'sawtooth';
+  o.frequency.setValueAtTime(1800, t); o.frequency.exponentialRampToValueAtTime(200, t + .18);
+  g.gain.setValueAtTime(.25, t); g.gain.exponentialRampToValueAtTime(.001, t + .2);
+  o.connect(g); g.connect(audio.destination); o.start(t); o.stop(t + .2);
+}
+
+function shoot(x, y) {
+  shots.push({x, y, type: webType, start: Date.now()});
+  thwip();
+  const hit = tracks.find(t => t.id && !t.missed && x > t.box[0] && x < t.box[0]+t.box[2] && y > t.box[1] && y < t.box[1]+t.box[3]);
+  lockId = hit ? hit.id : null;
+ 
+}
+
+function drawWeb(q) {
+  const W = canvas.width, H = canvas.height, k = Math.min(1, (Date.now() - q.start) / 150);
+  ctx.strokeStyle = q.type === 2 ? '#7df9ff' : '#fff'; ctx.lineWidth = 2;
+  const ends = q.type === 1 ? [[q.x-50,q.y],[q.x,q.y-30],[q.x+50,q.y]] : [[q.x,q.y]];
+  for (const [ex,ey] of ends) {
+    const x = W/2 + (ex - W/2)*k, y = H + (ey - H)*k;
+    ctx.beginPath(); ctx.moveTo(W/2, H);
+    if (q.type === 2) for (let i = 1; i < 8; i++) ctx.lineTo(W/2 + (x-W/2)*i/8 + (Math.random()-.5)*20, H + (y-H)*i/8);
+    ctx.lineTo(x, y); ctx.stroke();
+    if (k < 1) continue;
+    ctx.beginPath();
+    for (let a = 0; a < 6.28; a += .785) { ctx.moveTo(ex, ey); ctx.lineTo(ex + 30*Math.cos(a), ey + 30*Math.sin(a)); }
+    for (const r of [10, 20]) { ctx.moveTo(ex + r, ey); ctx.arc(ex, ey, r, 0, 6.29); }
+    ctx.stroke();
+  }
+}
+
+$('web').onclick = () => { webType = (webType + 1) % WEBS.length; $('web').textContent = '🕸️ Web: ' + WEBS[webType]; };
+$('zoom').onclick = () => {
+  zoom = zoom === 3 ? 1 : zoom + 1; $('zoom').textContent = '🔍 ' + zoom + 'x';
+  tracks = []; zone = null; heatPoints.length = 0;
+};
+$('heat').onclick = () => { showHeat = !showHeat; };
+$('gps').onclick = () => {
+  if (!navigator.geolocation || gpsWatch !== null) return;
+  place = 'GPS...';
+  gpsWatch = navigator.geolocation.watchPosition(
+    p => { place = p.coords.latitude.toFixed(4) + ', ' + p.coords.longitude.toFixed(4); },
+    () => { place = 'GPS OFF'; navigator.geolocation.clearWatch(gpsWatch); gpsWatch = null; });
+};
+$('rec').onclick = () => {
+  if (recorder) { recorder.stop(); recorder = null; $('rec').textContent = '⏺ Record'; return; }
+  if (!running || !window.MediaRecorder) return;
+  const chunks = [], r = new MediaRecorder(canvas.captureStream(15));
+  r.ondataavailable = e => chunks.push(e.data);
+  r.onstop = () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(chunks, {type: r.mimeType}));
+    link.download = 'ev-' + Date.now() + (r.mimeType.includes('mp4') ? '.mp4' : '.webm');
+    link.click();
+  };
+  r.start(); recorder = r; $('rec').textContent = '⏹ Stop';
+};
+
+async function openCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: facing, width: {ideal: 640}}, audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+  tracks = []; zone = null;
+}
+
+$('start').onclick = async () => {
+  if (running || starting) return;
+  starting = true;
+ 
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  try {
+    $('status').textContent = 'AI model load aagudhu...';
+    model = model || await cocoSsd.load();
+    await openCamera();
+    running = true;
+    navigator.wakeLock?.request('screen').catch(() => {});
+    $('status').textContent = 'Live';
+    loop();
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+  starting = false;
+};
+
+$('flip').onclick = async () => {
+  facing = facing === 'environment' ? 'user' : 'environment';
+  if (!running) return;
+  try { await openCamera(); }
+  catch (e) { $('status').textContent = 'Error: ' + e.message; }
+};
+
+$('zone').onclick = () => {
+  picking = []; zone = null;
+  $('status').textContent = 'Video-la rendu opposite corners thattunga';
+};
+
+canvas.onclick = e => {
+  if (!picking) {
+    const b = canvas.getBoundingClientRect();
+    if (running) shoot((e.clientX - b.left) * canvas.width / b.width, (e.clientY - b.top) * canvas.height / b.height);
+    return;
+  }
+  const r = canvas.getBoundingClientRect();
+  picking.push([(e.clientX - r.left) * canvas.width / r.width,
+                (e.clientY - r.top) * canvas.height / r.height]);
+  if (picking.length === 2) {
+    const [[x1,y1],[x2,y2]] = picking;
+    zone = [Math.min(x1,x2), Math.min(y1,y2), Math.abs(x2-x1), Math.abs(y2-y1)];
+    picking = null;
+    $('status').textContent = 'Zone ready';
+  }
+};
+
+function iou(a, b) {
+  const w = Math.max(0, Math.min(a[0]+a[2], b[0]+b[2]) - Math.max(a[0], b[0]));
+  const h = Math.max(0, Math.min(a[1]+a[3], b[1]+b[3]) - Math.max(a[1], b[1]));
+  return w*h / (a[2]*a[3] + b[2]*b[3] - w*h);
+}
+
+function track(detections) {
+  const free = new Set(tracks);
+  for (const d of detections) {
+    let best = null, score = 0.25;
+    for (const t of free) {
+      const s = iou(t.box, d.bbox);
+      if (t.type === d.class && s > score) { best = t; score = s; }
+    }
+    if (best) free.delete(best);
+    else { best = {type: d.class, hits: 0}; tracks.push(best); }
+    Object.assign(best, {box: d.bbox, score: d.score, missed: 0});
+    best.since = best.since || Date.now();
+    best.path = (best.path || []).concat([[d.bbox[0] + d.bbox[2]/2, d.bbox[1] + d.bbox[3]]]).slice(-30);
+    if (++best.hits === 3) {
+      best.id = nextId++; total++;
+    }
+  }
+  free.forEach(t => t.missed++);
+  tracks = tracks.filter(t => t.missed < 10);
+}
+
+function addAlert(text) {
+  if (!alerts) $('log').textContent = '';
+  alerts++;
+  const line = document.createElement('div');
+  line.textContent = new Date().toLocaleTimeString() + ' - ' + text;
+  $('log').prepend(line);
+  if (navigator.vibrate) navigator.vibrate(200);
+}
+
+const AMBER = '#35e0ff';
+let battery = null;
+navigator.getBattery?.().then(x => battery = x);
+
+function text(str, x, y, color = AMBER, size = 14) {
+  ctx.font = 'bold ' + size + 'px monospace';
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(x-4, y-size, ctx.measureText(str).width+8, size+6);
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+
+function brackets(x, y, w, h, color) {
+  const n = Math.min(w, h, 100) * 0.25;
+  ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.beginPath();
+  for (const [cx,cy,dx,dy] of [[x,y,1,1],[x+w,y,-1,1],[x,y+h,1,-1],[x+w,y+h,-1,-1]]) {
+    ctx.moveTo(cx+dx*n, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy+dy*n);
+  }
+  ctx.stroke();
+}
+
+function draw() {
+  const W = canvas.width, H = canvas.height, now = Date.now();
+  ctx.drawImage(frame, 0, 0);
+  if (showHeat) {
+    ctx.fillStyle = 'rgba(255,80,0,.08)';
+    heatPoints.forEach(([px,py]) => { ctx.beginPath(); ctx.arc(px, py, 18, 0, 7); ctx.fill(); });
+  }
+  ctx.shadowColor = AMBER; ctx.shadowBlur = 6;
+  if (zone) { ctx.strokeStyle = '#ff4d4f'; ctx.lineWidth = 3; ctx.strokeRect(...zone); }
+  let people = 0, vehicles = 0;
+  const persons = [], live = tracks.filter(t => t.id && !t.missed);
+  for (const t of live) {
+    const [x,y,w,h] = t.box;
+    const isPerson = t.type === 'person';
+    if (VEHICLES.includes(t.type)) vehicles++;
+    const fx = x + w/2, fy = y + h;
+    const inside = zone && fx > zone[0] && fx < zone[0]+zone[2] && fy > zone[1] && fy < zone[1]+zone[3];
+    if (inside && isPerson && !t.alerted) { t.alerted = true; addAlert('Person ' + t.id + ' zone-kulla vandhaar'); }
+    if (isPerson) { heatPoints.push([fx, fy]); if (heatPoints.length > 400) heatPoints.shift(); }
+    const color = inside || t.id === lockId ? '#ff4d4f' : AMBER;
+    if (t.id === lockId) {
+      ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+      ctx.arc(fx, y + h/2, 24, 0, 7); ctx.moveTo(fx, 0); ctx.lineTo(fx, y); ctx.stroke();
+      text('LOCKED', fx - 25, y + h/2 + 42, color);
+    }
+    brackets(x, y, w, h, color);
+    const age = now - t.since, top = Math.max(y - 8, 70);
+    if (age < 1500) {
+      text('IDENTIFYING...', x, top - 10, color);
+      ctx.fillStyle = color; ctx.fillRect(x, top, w * age / 1500, 5);
+    } else {
+      text(t.type.toUpperCase() + ' #' + t.id + ' ' + Math.round(t.score*100) + '% ' + Math.round(age/1000) + 's', x, top, color);
+    }
+    if (isPerson) {
+      people++;
+      // rough guess: 5.5 ft tall person, full body visible
+      const feet = 5.5 * 0.8 * Math.max(W, H) / h;
+      persons.push({x: fx, y: y + h/2});
+      text('~' + feet.toFixed(1) + ' FT', fx - 28, y + h + 18, color);
+    }
+  }
+  persons.sort((a, b) => a.x - b.x);
+  ctx.strokeStyle = AMBER; ctx.lineWidth = 1.5; ctx.beginPath();
+  persons.forEach(q => ctx.lineTo(q.x, q.y)); ctx.stroke();
+  persons.forEach(q => ctx.strokeRect(q.x-4, q.y-4, 8, 8));
+
+  text((now % 1000 < 500 ? '● ' : '  ') + 'REC', 12, 24, '#ff4d4f');
+  text(new Date().toLocaleTimeString('en-IN'), 12, 48);
+  text('NET ' + (navigator.onLine ? 'ON' : 'OFF'), W-84, 24);
+  if (battery) text('BAT ' + Math.round(battery.level*100) + '%', W-84, 48);
+
+  const r = 42, cx = W - r - 10, cy = H - r - 10;
+  ctx.fillStyle = 'rgba(0,0,0,.5)'; ctx.strokeStyle = AMBER; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 7); ctx.fill(); ctx.stroke();
+  const sweep = now / 600;
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + r*Math.cos(sweep), cy + r*Math.sin(sweep)); ctx.stroke();
+  ctx.fillStyle = AMBER;
+  persons.forEach(q => ctx.fillRect(cx + (q.x/W - .5)*r*1.3 - 3, cy + (q.y/H - .5)*r*1.3 - 3, 6, 6));
+  shots = shots.filter(q => now - q.start < 900);
+  shots.forEach(drawWeb);
+  if (place) text(place, 12, H - 12);
+  ctx.shadowBlur = 0;
+
+  $('p').textContent = people; $('v').textContent = vehicles;
+  $('t').textContent = total; $('a').textContent = alerts;
+}
+
+const KINDS = [['Person','#3ddc84'],['Vehicle','#ffc53d'],['Other','#40a9ff']];
+const kindCount = [0,0,0], history = [], speeds = [], counted = new Set();
+let lastSample = 0, loiterCount = 0;
+
+function lineChart(id, series) {
+  const c = $(id), g = c.getContext('2d'), max = Math.max(1, ...series.flatMap(q => q.data));
+  g.clearRect(0, 0, 300, 200);
+  g.fillStyle = '#8aa0b8'; g.font = '16px monospace'; g.fillText('max ' + +max.toFixed(1), 6, 18);
+  for (const q of series) {
+    g.strokeStyle = q.color; g.lineWidth = 3; g.beginPath();
+    q.data.forEach((v, i) => g.lineTo(i * 300/59, 190 - v/max*160));
+    g.stroke();
+  }
+}
+
+function dashboard() {
+  const now = Date.now(), W = canvas.width, H = canvas.height;
+  if (now - lastSample < 1000) return;
+  const dt = (now - lastSample) / 1000; lastSample = now;
+  const live = tracks.filter(t => t.id && !t.missed);
+  let fastest = 0;
+  for (const t of live) {
+    const kind = t.type === 'person' ? 0 : VEHICLES.includes(t.type) ? 1 : 2;
+    if (!counted.has(t.id)) { counted.add(t.id); kindCount[kind]++; }
+    if (kind !== 0) continue;
+    // rough guess: 1.7 m tall person, full body visible
+    const [x,,w,h] = t.box, z = 1.7 * 0.8 * Math.max(W, H) / h;
+    const pos = [(x + w/2 - W/2) * 1.7 / h, z];
+    if (t.pos && dt < 2) fastest = Math.max(fastest, Math.min(5, Math.hypot(pos[0]-t.pos[0], pos[1]-t.pos[1]) / dt));
+    t.pos = pos;
+    if (!t.loitered && now - t.since > 30000) { t.loitered = true; loiterCount++; addAlert('Person ' + t.id + ' 30 second-ku mela nikkiraar'); }
+  }
+  $('loit').textContent = loiterCount;
+  history.push([live.filter(t => t.type === 'person').length, live.filter(t => VEHICLES.includes(t.type)).length]);
+  speeds.push(fastest);
+  if (history.length > 60) { history.shift(); speeds.shift(); }
+  lineChart('count', [{color: KINDS[0][1], data: history.map(q => q[0])}, {color: KINDS[1][1], data: history.map(q => q[1])}]);
+  lineChart('speed', [{color: '#35e0ff', data: speeds}]);
+
+  const g = $('pie').getContext('2d'), all = kindCount.reduce((a, b) => a + b, 0);
+  g.clearRect(0, 0, 300, 200);
+  let start = -Math.PI/2;
+  KINDS.forEach(([name, color], i) => {
+    const part = all ? kindCount[i]/all : 0;
+    g.strokeStyle = color; g.lineWidth = 28; g.beginPath(); g.arc(75, 100, 55, start, start + part*2*Math.PI); g.stroke();
+    start += part*2*Math.PI;
+    g.fillStyle = color; g.font = '18px monospace'; g.fillText(name + ' ' + Math.round(part*100) + '%', 150, 70 + i*34);
+  });
+
+  const m = $('map').getContext('2d');
+  m.clearRect(0, 0, 300, 200);
+  m.fillStyle = 'rgba(255,90,0,.12)';
+  heatPoints.forEach(([px,py]) => { m.beginPath(); m.arc(px/W*300, py/H*200, 12, 0, 7); m.fill(); });
+  m.strokeStyle = '#3ddc84'; m.lineWidth = 2;
+  live.forEach(t => { m.beginPath(); t.path.forEach(([px,py]) => m.lineTo(px/W*300, py/H*200)); m.stroke(); });
+}
+
+async function loop() {
+  try {
+    if (video.readyState >= 2) {
+      if (frame.width !== canvas.width) { frame.width = canvas.width; frame.height = canvas.height; }
+      const vw = video.videoWidth, vh = video.videoHeight;
+      fctx.drawImage(video, (vw - vw/zoom)/2, (vh - vh/zoom)/2, vw/zoom, vh/zoom, 0, 0, frame.width, frame.height);
+      track(await model.detect(frame, 20, 0.5));
+      draw();
+      dashboard();
+    }
+  } catch (e) {
+    $('status').textContent = 'Error: ' + e.message;
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
