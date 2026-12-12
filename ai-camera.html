@@ -1,0 +1,377 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Camera</title>
+<style>
+body{margin:0;background:#05080c;color:#5ff;font:14px monospace}
+#view{position:relative;height:65vh;background:#000}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.night{filter:brightness(2.2) contrast(1.4) sepia(1) hue-rotate(55deg) saturate(3)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;padding:10px}
+button{background:#0b1a22;color:#5ff;border:1px solid #5ff;border-radius:8px;padding:10px;font:inherit}
+button.on{background:#5ff;color:#000}
+#info{padding:0 12px 20px;line-height:1.7;white-space:pre-line}
+</style>
+</head>
+<body>
+<div id="view"><video id="v" playsinline muted></video><canvas id="c"></canvas></div>
+<div class="bar">
+<button id="start">Start camera</button>
+<button id="night">Night mode</button>
+<button id="animals">Animals only</button>
+<button id="age">Age estimate</button>
+<button id="gps">My GPS</button>
+<button id="zone">Intrusion zone</button>
+<button id="loiter">Loitering</button>
+<button id="bag">Unattended bag</button>
+<button id="motion">Motion</button>
+<button id="heat">Heatmap</button>
+<button id="speed">Speed (rough)</button>
+<button id="pose">Body pose</button>
+<button id="mood">Expression</button>
+<button id="qr">QR / barcode</button>
+<button id="voice">Tamil voice</button>
+<button id="hud">Suit HUD</button>
+<button id="torch">Torch</button>
+<button id="flip">Front / back</button>
+<button id="snap">Save photo</button>
+</div>
+<div class="bar"><button id="mic">🎤 Ask</button>
+<input id="ask" placeholder="Type in Tamil or English" style="flex:1;min-width:140px;background:#0b1a22;color:#5ff;border:1px solid #5ff;border-radius:8px;padding:10px;font:inherit">
+<button id="send">Send</button></div>
+<div id="info">Tap Start camera.</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/pose-detection@2.1.3/dist/pose-detection.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const v=$('v'),c=$('c'),g=c.getContext('2d');
+const ANIMALS=['bird','cat','dog','horse','sheep','cow','elephant','bear','zebra','giraffe'];
+let model,faces=[],tracks=[],nextId=1,animalsOnly=false,ageOn=false,ageReady=false,gpsText='GPS: off',status='',lastFace=0,watching=false;
+
+const on={};
+const TAMIL=Object.fromEntries("person:மனிதர்|bicycle:சைக்கிள்|car:கார்|motorcycle:பைக்|airplane:விமானம்|bus:பேருந்து|train:ரயில்|truck:லாரி|boat:படகு|traffic light:சிக்னல் விளக்கு|fire hydrant:தீயணைப்புக் குழாய்|stop sign:நிறுத்தப் பலகை|parking meter:பார்க்கிங் மீட்டர்|bench:பெஞ்ச்|bird:பறவை|cat:பூனை|dog:நாய்|horse:குதிரை|sheep:ஆடு|cow:மாடு|elephant:யானை|bear:கரடி|zebra:வரிக்குதிரை|giraffe:ஒட்டகச்சிவிங்கி|backpack:முதுகுப் பை|umbrella:குடை|handbag:கைப்பை|tie:டை|suitcase:சூட்கேஸ்|frisbee:பறக்கும் தட்டு|skis:பனிச்சறுக்குக் கட்டைகள்|snowboard:பனிப்பலகை|sports ball:பந்து|kite:பட்டம்|baseball bat:மட்டை|baseball glove:கையுறை|skateboard:ஸ்கேட்போர்டு|surfboard:அலைச்சறுக்குப் பலகை|tennis racket:டென்னிஸ் மட்டை|bottle:பாட்டில்|wine glass:கண்ணாடிக் கோப்பை|cup:கப்|fork:முள் கரண்டி|knife:கத்தி|spoon:கரண்டி|bowl:கிண்ணம்|banana:வாழைப்பழம்|apple:ஆப்பிள்|sandwich:சாண்ட்விச்|orange:ஆரஞ்சு|broccoli:ப்ரோக்கோலி|carrot:கேரட்|hot dog:ஹாட் டாக்|pizza:பீட்சா|donut:டோனட்|cake:கேக்|chair:நாற்காலி|couch:சோபா|potted plant:பூந்தொட்டிச் செடி|bed:கட்டில்|dining table:சாப்பாட்டு மேசை|toilet:கழிப்பறை|tv:டிவி|laptop:லேப்டாப்|mouse:மவுஸ்|remote:ரிமோட்|keyboard:கீபோர்டு|cell phone:மொபைல் போன்|microwave:மைக்ரோவேவ்|oven:ஓவன்|toaster:டோஸ்டர்|sink:தொட்டி|refrigerator:குளிர்சாதனப் பெட்டி|book:புத்தகம்|clock:கடிகாரம்|vase:பூச்சாடி|scissors:கத்தரிக்கோல்|teddy bear:பொம்மைக் கரடி|hair drier:ஹேர் டிரையர்|toothbrush:பல் துலக்கி".split('|').map(p=>p.split(':')));
+const ALERTS={'Intrusion detected':'எச்சரிக்கை, தடை செய்யப்பட்ட பகுதியில் ஒருவர்','Loitering detected':'ஒருவர் நீண்ட நேரமாக நிற்கிறார்','Unattended bag':'கவனிக்கப்படாத பை உள்ளது','Motion detected':'அசைவு தெரிகிறது'};
+function say(text){
+  if(!on.voice||!window.speechSynthesis||speechSynthesis.speaking)return false;
+  const u=new SpeechSynthesisUtterance(text);u.lang='ta-IN';
+  const voice=speechSynthesis.getVoices().find(x=>x.lang.toLowerCase().startsWith('ta'));
+  if(voice)u.voice=voice;
+  speechSynthesis.speak(u);return true;
+}
+function announce(found){
+  const fresh=[...new Set(found.map(d=>d.class))].filter(k=>Date.now()-(said[k]||0)>10000);
+  if(fresh.length&&say(fresh.map(k=>TAMIL[k]||k).join(', ')))for(const k of fresh)said[k]=Date.now();
+}
+let zone=null,drag=null,poses=[],poseModel,codes=[],prev=null,said={},heat,facing='environment',torch=false;
+for(const k of ['zone','loiter','bag','motion','heat','speed','voice','pose','mood','qr','hud']){
+  $(k).onclick=async()=>{
+    on[k]=!on[k];$(k).classList.toggle('on',on[k]);
+    if(k==='zone'){zone=null;if(on[k])status='Drag on the video to draw the zone';else status=''}
+    if(k==='heat')heat=null;
+    if(k==='voice'&&window.speechSynthesis){
+      speechSynthesis.cancel();said={};
+      if(on.voice){
+        say('தமிழ் குரல் இயக்கப்பட்டது');
+        const list=speechSynthesis.getVoices();
+        status=list.length&&!list.some(x=>x.lang.toLowerCase().startsWith('ta'))?'Tamil voice not found: install Tamil in phone text-to-speech settings':'';
+      }else status='';
+    }
+    if(k==='motion')prev=null;
+    try{
+      if(k==='pose'&&on[k]&&!poseModel){
+        status='Loading pose model...';
+        poseModel=await poseDetection.createDetector(poseDetection.SupportedModels.MoveNet,{modelType:poseDetection.movenet.modelType.MULTIPOSE_LIGHTNING});
+        status='';
+      }
+      if(k==='mood'&&on[k])await loadFace();
+      if(k==='qr'&&on[k]&&!('BarcodeDetector' in window)){status='QR scan is not supported in this browser';on.qr=false;$('qr').classList.remove('on')}
+    }catch(e){status=k+' failed: '+e.message;on[k]=false;$(k).classList.remove('on')}
+  };
+}
+async function loadFace(){
+  if(ageReady)return;
+  status='Loading face models...';
+  const url='https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+  await faceapi.nets.tinyFaceDetector.loadFromUri(url);
+  await faceapi.nets.ageGenderNet.loadFromUri(url);
+  await faceapi.nets.faceExpressionNet.loadFromUri(url);
+  ageReady=true;status='';
+}
+function point(e){
+  const r=c.getBoundingClientRect(),k=Math.min(r.width/c.width,r.height/c.height);
+  return [(e.clientX-r.left-(r.width-c.width*k)/2)/k,(e.clientY-r.top-(r.height-c.height*k)/2)/k];
+}
+c.style.touchAction='none';
+c.onpointerdown=e=>{if(on.zone){drag=point(e);c.setPointerCapture(e.pointerId)}};
+c.onpointermove=e=>{if(drag){const [x,y]=point(e);zone=[Math.min(x,drag[0]),Math.min(y,drag[1]),Math.abs(x-drag[0]),Math.abs(y-drag[1])]}};
+c.onpointerup=c.onpointercancel=()=>{if(drag){drag=null;status=''}};
+
+async function openCamera(){
+  if(v.srcObject)v.srcObject.getTracks().forEach(t=>t.stop());
+  v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false});
+  await v.play();
+  tracks=[];prev=null;heat=null;zone=null;torch=false;$('torch').classList.remove('on');
+}
+$('flip').onclick=async()=>{
+  if(!v.srcObject)return;
+  facing=facing==='user'?'environment':'user';
+  try{await openCamera()}catch(e){status='Camera error: '+e.message}
+};
+$('torch').onclick=async()=>{
+  try{
+    await v.srcObject.getVideoTracks()[0].applyConstraints({advanced:[{torch:!torch}]});
+    torch=!torch;$('torch').classList.toggle('on',torch);
+  }catch(e){status='Torch is not available'}
+};
+$('snap').onclick=()=>{
+  if(!v.videoWidth)return;
+  const o=document.createElement('canvas'),x=o.getContext('2d');
+  o.width=v.videoWidth;o.height=v.videoHeight;
+  if(v.classList.contains('night'))x.filter=getComputedStyle(v).filter;
+  x.drawImage(v,0,0);x.filter='none';x.drawImage(c,0,0);
+  const a=document.createElement('a');a.href=o.toDataURL('image/png');a.download='ai-camera-'+Date.now()+'.png';a.click();
+};
+function alertUser(msg,list){
+  list.push(msg);
+  if(Date.now()-(said[msg]||0)>8000&&say(ALERTS[msg]||msg))said[msg]=Date.now();
+}
+function drawHud(found,alerts){
+  const W=c.width,H=c.height,t=Date.now()/1000,u=Math.max(W,H)/100;
+  g.save();g.lineWidth=u*0.25;
+  // red mask-edge frames on both sides
+  for(const s of [-1,1]){
+    const x0=s<0?0:W;
+    const gr=g.createLinearGradient(x0,0,x0-s*W*0.16,0);
+    gr.addColorStop(0,'rgba(255,40,60,0.55)');gr.addColorStop(1,'rgba(255,40,60,0)');
+    g.fillStyle=gr;g.fillRect(s<0?0:W*0.84,0,W*0.16,H);
+    g.strokeStyle='#ff3b4e';g.beginPath();
+    g.moveTo(x0-s*W*0.02,H*0.25);g.lineTo(x0-s*W*0.06,H*0.35);g.lineTo(x0-s*W*0.06,H*0.65);g.lineTo(x0-s*W*0.02,H*0.75);g.stroke();
+  }
+  g.strokeStyle='#4ff';g.fillStyle='#4ff';g.font=u*2.2+'px monospace';
+  // side level bars (animated)
+  for(const [x,l,lab] of [[W*0.075,0.6+0.2*Math.sin(t),'PWR'],[W*0.925-u*1.5,0.7+0.15*Math.cos(t*0.8),'WEB']]){
+    g.strokeRect(x,H*0.38,u*1.5,H*0.24);g.fillRect(x,H*0.62-H*0.24*l,u*1.5,H*0.24*l);
+    g.fillText(lab,x-u*0.5,H*0.35);
+  }
+  // centre reticle
+  const cx=W/2,cy=H/2,r=u*6;
+  g.beginPath();g.arc(cx,cy,r,0,7);g.stroke();
+  g.beginPath();g.arc(cx,cy,r*1.6,t,t+2);g.stroke();
+  g.beginPath();g.arc(cx,cy,r*1.6,t+3.14,t+5.14);g.stroke();
+  g.beginPath();g.moveTo(cx-r*2.2,cy);g.lineTo(cx-r*0.6,cy);g.moveTo(cx+r*0.6,cy);g.lineTo(cx+r*2.2,cy);
+  g.moveTo(cx,cy-r*2.2);g.lineTo(cx,cy-r*0.6);g.moveTo(cx,cy+r*0.6);g.lineTo(cx,cy+r*2.2);g.stroke();
+  // corner brackets + scan line
+  const m=W*0.1,k=u*3;
+  g.beginPath();
+  for(const [x,y,a,b] of [[m,H*0.08,1,1],[W-m,H*0.08,-1,1],[m,H*0.92,1,-1],[W-m,H*0.92,-1,-1]]){g.moveTo(x+a*k,y);g.lineTo(x,y);g.lineTo(x,y+b*k)}
+  g.stroke();
+  g.globalAlpha=0.35;const sy=H*(0.1+0.8*((t*0.4)%1));g.fillRect(m,sy,W-2*m,u*0.2);g.globalAlpha=1;
+  // target brackets on detected objects
+  g.strokeStyle='#ffb340';g.fillStyle='#ffb340';
+  for(const d of found){
+    const [x,y,w,h]=d.bbox,q=Math.min(w,h)*0.25;
+    g.beginPath();
+    for(const [px,py,a,b] of [[x,y,1,1],[x+w,y,-1,1],[x,y+h,1,-1],[x+w,y+h,-1,-1]]){g.moveTo(px+a*q,py);g.lineTo(px,py);g.lineTo(px,py+b*q)}
+    g.stroke();
+    g.fillText((d.class==='person'?'SUBJECT':d.class.toUpperCase())+' #'+d.t.id,x,y-u*0.6);
+  }
+  // assistant status line
+  g.fillStyle='#4ff';
+  const msg=alerts.length?'ALERT: '+alerts[0].toUpperCase():found.length?'SCANNING... '+found.length+' TARGET'+(found.length>1?'S':''):'ALL CLEAR. STANDING BY';
+  g.fillText('SUIT AI > '+msg,m,H*0.96);
+  g.fillText(new Date().toLocaleTimeString(),W-m-u*14,H*0.96);
+  g.restore();
+}
+let lastFound=[];
+function speakNow(t){
+  if(!window.speechSynthesis)return;
+  speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(t);u.lang='ta-IN';
+  const vo=speechSynthesis.getVoices().find(x=>x.lang.toLowerCase().startsWith('ta'));
+  if(vo)u.voice=vo;speechSynthesis.speak(u);
+}
+function answer(q){
+  q=q.toLowerCase();
+  const cnt={};for(const d of lastFound)cnt[d.class]=(cnt[d.class]||0)+1;
+  const list=Object.entries(cnt).map(([k,n])=>n+' '+(TAMIL[k]||k)).join(', ');
+  if(/எத்தனை|how many|count/.test(q)){
+    if(/பேர்|ஆட்கள்|மனிதர்|people|person/.test(q))return (cnt.person||0)+' பேர் தெரிகிறார்கள்';
+    return list?'மொத்தம்: '+list:'எதுவும் தெரியவில்லை';
+  }
+  if(/நேரம்|time/.test(q))return 'இப்போது நேரம் '+new Date().toLocaleTimeString('ta-IN');
+  if(/எங்கே|இடம்|location|gps|where/.test(q)){
+    if(!watching)$('gps').click();
+    return gpsText.includes(',')?'உங்கள் இடம்: '+gpsText.replace('GPS: ',''):'இடத்தைத் தேடுகிறேன், சற்று காத்திருங்கள்';
+  }
+  if(/இரவு|night/.test(q)){$('night').click();return 'இரவு பார்வை மாற்றப்பட்டது'}
+  if(/hud|ஹட்|சூட்|suit/.test(q)){$('hud').click();return 'சூட் திரை மாற்றப்பட்டது'}
+  if(/என்ன|what|see|தெரி|இருக்கு|யார்/.test(q))return list?'எனக்குத் தெரிவது: '+list:'எதுவும் தெரியவில்லை';
+  return 'கேளுங்கள்: என்ன தெரிகிறது, எத்தனை பேர், நேரம் என்ன, நான் எங்கே, இரவு பார்வை, சூட் திரை';
+}
+function ask(q){
+  if(!q.trim())return;
+  const a=answer(q);status='🤖 '+a;speakNow(a);
+}
+$('send').onclick=()=>{ask($('ask').value);$('ask').value=''};
+$('ask').onkeydown=e=>{if(e.key==='Enter')$('send').click()};
+$('mic').onclick=()=>{
+  const R=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!R){status='Voice input not supported here: type instead';return}
+  const r=new R();r.lang='ta-IN';
+  status='🎤 Listening...';
+  r.onresult=e=>{const t=e.results[0][0].transcript;status='You: '+t;ask(t)};
+  r.onerror=e=>{status='Mic error: '+e.error};
+  r.start();
+};
+function moved(){
+  const m=moved.c||(moved.c=document.createElement('canvas'));m.width=64;m.height=48;
+  const x=m.getContext('2d',{willReadFrequently:true});x.drawImage(v,0,0,64,48);
+  const d=x.getImageData(0,0,64,48).data;let n=0;
+  if(prev)for(let i=0;i<d.length;i+=4)if(Math.abs(d[i+1]-prev[i+1])>30)n++;
+  prev=d;return n>90;
+}
+function extras(found){
+  const now=Date.now(),alerts=[];
+  const people=found.filter(d=>d.class==='person');
+  for(const d of found){
+    const t=d.t,[x,y,w,h]=d.bbox;
+    if(on.zone&&zone&&d.class==='person'){
+      const fx=x+w/2,fy=y+h;
+      if(fx>zone[0]&&fx<zone[0]+zone[2]&&fy>zone[1]&&fy<zone[1]+zone[3]){alertUser('Intrusion detected',alerts);box(x,y,w,h,'INTRUSION','#f33')}
+    }
+    if(!t.since||Math.hypot(t.x-t.ax,t.y-t.ay)>Math.max(w,h)*0.5){t.since=now;t.ax=t.x;t.ay=t.y}
+    const still=(now-t.since)/1000;
+    if(on.loiter&&d.class==='person'&&still>10){alertUser('Loitering detected',alerts);box(x,y,w,h,'LOITERING','#fa0')}
+    if(on.bag&&['backpack','handbag','suitcase'].includes(d.class)){
+      const near=people.some(p=>Math.hypot(p.t.x-t.x,p.t.y-t.y)<p.bbox[3]);
+      if(near)t.since=now;
+      else if(still>10){alertUser('Unattended bag',alerts);box(x,y,w,h,'UNATTENDED','#f33')}
+    }
+    if(on.speed){
+      const width={person:0.5,car:1.8,bus:2.5,truck:2.5,motorcycle:0.8,bicycle:0.6}[d.class];
+      if(width){
+        if(!t.s||now-t.s.time>=1000){
+          if(t.s)t.kmh=Math.hypot(t.x-t.s.x,t.y-t.s.y)/w*width/((now-t.s.time)/1000)*3.6;
+          t.s={x:t.x,y:t.y,time:now};
+        }
+        if(t.kmh!==undefined)box(x,y,w,h,'~'+Math.round(t.kmh)+' km/h','#5f5');
+      }
+    }
+  }
+  if(on.motion&&moved())alertUser('Motion detected',alerts);
+  return alerts;
+}
+
+$('start').onclick=async()=>{
+  $('start').disabled=true;
+  try{
+    $('info').textContent='Opening camera...';
+    await openCamera();
+    $('info').textContent='Loading AI model...';
+    model=await cocoSsd.load();
+    loop();
+  }catch(e){
+    $('info').textContent='Error: '+e.message;
+    $('start').disabled=false;
+  }
+};
+$('night').onclick=e=>{v.classList.toggle('night');e.target.classList.toggle('on')};
+$('animals').onclick=e=>{animalsOnly=!animalsOnly;tracks=[];e.target.classList.toggle('on')};
+$('age').onclick=async e=>{
+  ageOn=!ageOn;faces=[];e.target.classList.toggle('on',ageOn);
+  if(ageOn){try{await loadFace()}catch(err){status='Face models failed: '+err.message;ageOn=false;e.target.classList.remove('on')}}
+};
+$('gps').onclick=()=>{
+  if(watching)return;
+  if(!navigator.geolocation){gpsText='GPS: not supported';return}
+  watching=true;gpsText='GPS: searching...';
+  navigator.geolocation.watchPosition(p=>{
+    const q=p.coords;
+    gpsText=`GPS: ${q.latitude.toFixed(5)}, ${q.longitude.toFixed(5)} (±${Math.round(q.accuracy)} m)`;
+    if(!model)$('info').textContent=gpsText;
+  },err=>{gpsText='GPS error: '+err.message},{enableHighAccuracy:true});
+};
+
+function track(found){
+  const now=Date.now(),used=new Set();
+  for(const d of found){
+    const [x,y,w,h]=d.bbox,cx=x+w/2,cy=y+h/2;
+    let best=null,bd=Math.max(w,h);
+    for(const t of tracks){
+      const dist=Math.hypot(t.x-cx,t.y-cy);
+      if(!used.has(t)&&t.cls===d.class&&dist<bd){best=t;bd=dist}
+    }
+    if(!best){best={id:nextId++,cls:d.class,path:[]};tracks.push(best)}
+    used.add(best);
+    Object.assign(best,{x:cx,y:cy,seen:now});
+    best.path.push([cx,cy]);
+    if(best.path.length>30)best.path.shift();
+    d.t=best;
+  }
+  tracks=tracks.filter(t=>now-t.seen<1000);
+}
+
+function box(x,y,w,h,label,color){
+  g.strokeStyle=color;g.lineWidth=Math.max(2,c.width/300);
+  g.strokeRect(x,y,w,h);
+  if(!label)return;
+  const size=Math.max(14,c.width/40);
+  g.font=size+'px monospace';
+  g.fillStyle=color;g.fillRect(x,y,g.measureText(label).width+8,size+6);
+  g.fillStyle='#000';g.fillText(label,x+4,y+size);
+}
+
+async function loop(){
+  try{
+    let found=await model.detect(v,30,0.5);
+    if(animalsOnly)found=found.filter(d=>ANIMALS.includes(d.class));
+    track(found);
+    if((ageOn||on.mood)&&ageReady&&Date.now()-lastFace>700){
+      lastFace=Date.now();
+      faces=await faceapi.detectAllFaces(v,new faceapi.TinyFaceDetectorOptions()).withFaceExpressions().withAgeAndGender();
+    }
+    if(on.pose&&poseModel)poses=await poseModel.estimatePoses(v);
+    if(on.qr&&'BarcodeDetector' in window)codes=await new BarcodeDetector().detect(v);
+    c.width=v.videoWidth;c.height=v.videoHeight;
+    if(on.heat){
+      if(!heat||heat.width!==c.width||heat.height!==c.height){heat=document.createElement('canvas');heat.width=c.width;heat.height=c.height}
+      const x=heat.getContext('2d');x.fillStyle='rgba(255,80,0,0.04)';
+      for(const d of found){x.beginPath();x.arc(d.t.x,d.t.y,c.width/30,0,7);x.fill()}
+      g.drawImage(heat,0,0);
+    }
+    for(const d of found){
+      const color=ANIMALS.includes(d.class)?'#fb4':'#5ff';
+      box(...d.bbox,'',color);
+      g.beginPath();d.t.path.forEach((p,i)=>i?g.lineTo(...p):g.moveTo(...p));g.stroke();
+    }
+    if(ageOn||on.mood)for(const f of faces){
+      const q=f.detection.box,parts=[];
+      if(ageOn)parts.push('age ~'+Math.round(f.age));
+      if(on.mood)parts.push(Object.entries(f.expressions).sort((m,n)=>n[1]-m[1])[0][0]);
+      box(q.x,q.y,q.width,q.height,parts.join(' '),'#f6c');
+    }
+    if(on.pose)for(const p of poses){
+      const k=p.keypoints;
+      g.strokeStyle='#0f8';g.lineWidth=Math.max(2,c.width/300);
+      for(const [i,j] of poseDetection.util.getAdjacentPairs(poseDetection.SupportedModels.MoveNet)){
+        if(k[i].score>0.3&&k[j].score>0.3){g.beginPath();g.moveTo(k[i].x,k[i].y);g.lineTo(k[j].x,k[j].y);g.stroke()}
+      }
+    }
+    if(on.qr)for(const q of codes){const r=q.boundingBox;box(r.x,r.y,r.width,r.height,q.rawValue.slice(0,40),'#ff5')}
+    lastFound=found;
+    const alerts=extras(found);
+    announce(found);
+    if(on.zone&&zone)box(...zone,'ZONE','#f33');
+    if(on.hud)drawHud(found,[...alerts]);
+    $('info').textContent=[...new Set(alerts),gpsText,status].join('\n');
+  }catch(e){$('info').textContent='Error: '+e.message}
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
